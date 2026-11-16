@@ -61,16 +61,21 @@ kernel[(grid,)](x, out, sums, N=4096, BLOCK=128, num_warps=4)
 
 ## `num_warps`
 
-`num_warps` is the number of threads W of a program instance: used as is
-when > 0, and the size of the first domain of the kernel's board
-configuration when 0 (the default), i.e. one cluster per instance. The
-resolved value is the kernel's `num_warps` and part of its cache key; a
-different `num_warps` recompiles.
+`num_warps` is the number of threads W of a program instance, used as is
+when > 0. When 0 (the default) it is resolved from the kernel source before
+the cache key is computed (`CPUBackend.resolve_options`, through the generic
+hook of patch 0021): the size of the first domain of the kernel's board
+configuration, i.e. one cluster, if the kernel or a JIT function it calls
+uses `tl.dev.parallel`, and 1 otherwise. The resolved value is the kernel's
+`num_warps` and part of its cache key; a different `num_warps` recompiles.
 
-The runtime gives a launch W CPUs per instance only if the kernel forks a
-parallel region (`metadata.cpu_threads` is W, otherwise 1). A kernel without
-`tl.dev.parallel` keeps one CPU per instance whatever `num_warps` says, so
-`num_warps` passed out of GPU habit costs no parallelism.
+The runtime gives every program instance exactly W CPUs, and with them W
+scratchpad shares (`metadata.cpu_threads` is W), whether or not the kernel
+still forks a parallel region after compilation; a one-iteration
+`tl.dev.parallel` loop that the compiler folds away keeps its W CPUs. A
+kernel without parallel region launched with `num_warps` = W > 1 runs on one
+CPU and leaves the other W - 1 of its slot idle: this is how a single thread
+gets the scratchpad of several CPUs, e.g. a whole cluster's.
 
 ## Pipeline
 

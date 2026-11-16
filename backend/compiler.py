@@ -1,5 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget
 from triton._C.libtriton import ir, passes
+import dataclasses
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 from types import ModuleType
@@ -46,23 +47,55 @@ def _use_ime_pipeline() -> bool:
 
 
 # ----------------------- Threads per program instance -----------------------
-# `num_warps` is the number of threads of a program instance: used as is when
-# > 0, and one cluster of the kernel's board configuration (board.py) when 0.
-# The resolved value is the kernel's num_warps. tl.dev.parallel loops are
-# distributed over that many threads (buddy-mlir --cpar-distribute-loops,
-# --cpar-forall-to-parallel and --cpar-outline-to-runtime). The runtime
-# reserves CPUs for the threads only if the kernel actually forks a parallel
-# region (metadata["cpu_threads"], see pack_metadata).
+# `num_warps` is the number of threads of a program instance, and the runtime
+# reserves exactly that many CPUs for it, with their scratchpad shares,
+# whether or not the kernel forks a parallel region (metadata["cpu_threads"],
+# see pack_metadata). A kernel without parallel region given num_warps > 1
+# runs on one CPU of its slot and leaves the others idle; that is how a single
+# thread gets several CPUs' scratchpad. num_warps = 0 is resolved from the
+# kernel source (resolve_options): one cluster of the board configuration
+# (board.py) if the kernel or a function it calls uses tl.dev.parallel, 1
+# otherwise. tl.dev.parallel loops are distributed over num_warps threads
+# (buddy-mlir --cpar-distribute-loops, --cpar-forall-to-parallel and
+# --cpar-outline-to-runtime).
 
-# Fork/join entry point of the CPU runtime (backend/runtime).
-_CPAR_RUNTIME_SYMBOL = "__cpar_parallel"
 
-
-def _resolve_num_warps(num_warps, config_name) -> int:
+def _check_num_warps(num_warps) -> int:
     num_warps = int(num_warps or 0)
     if num_warps < 0:
         raise ValueError(f"num_warps must be >= 0, got {num_warps}")
-    return num_warps if num_warps > 0 else board.cluster_size(config_name)
+    return num_warps
+
+
+def _uses_parallel(fn, seen=None) -> bool:
+    """Whether the JIT function or a JIT function it calls uses tl.dev.parallel.
+
+    A syntactic check: an attribute ``<...>.dev.parallel`` in the source, and
+    the same check on every name or ``module.name`` that resolves to a JIT
+    function in the function's scope.
+    """
+    import ast
+    from triton.runtime.jit import JITFunction
+
+    seen = set() if seen is None else seen
+    if id(fn) in seen:
+        return False
+    seen.add(id(fn))
+    scope = fn.get_capture_scope()
+    for node in ast.walk(ast.parse(fn.src)):
+        if isinstance(node, ast.Attribute):
+            if node.attr == "parallel" and isinstance(node.value, ast.Attribute) \
+                    and node.value.attr == "dev":
+                return True
+            if isinstance(node.value, ast.Name):
+                target = getattr(scope.get(node.value.id), node.attr, None)
+                if isinstance(target, JITFunction) and _uses_parallel(target, seen):
+                    return True
+        elif isinstance(node, ast.Name):
+            target = scope.get(node.id)
+            if isinstance(target, JITFunction) and _uses_parallel(target, seen):
+                return True
+    return False
 
 
 def _cpar_distribute_args(options) -> list:
@@ -76,13 +109,8 @@ def _cpar_distribute_args(options) -> list:
 
 
 def _record_cpu_threads(llir: str, metadata, options) -> str:
-    """Threads the runtime reserves per program instance.
-
-    num_warps if the kernel forks parallel regions, 1 otherwise: a kernel
-    without parallel region would leave the other CPUs of its slot idle.
-    """
-    forks = re.search(rf"\bcall void @{_CPAR_RUNTIME_SYMBOL}\(", llir) is not None
-    metadata["cpu_threads"] = options.num_warps if forks else 1
+    """Threads the runtime reserves per program instance: num_warps."""
+    metadata["cpu_threads"] = options.num_warps
     metadata["board_config"] = options.board_config
     return llir
 
@@ -972,11 +1000,25 @@ class CPUBackend(BaseBackend):
         _resolve_target(args)
         if not args.get("board_config"):
             args["board_config"] = board.config_for_target(args.get("target_cpu")).name
-        args["num_warps"] = _resolve_num_warps(args.get("num_warps"), args["board_config"])
+        args["num_warps"] = _check_num_warps(args.get("num_warps"))
         options = CPUOptions(**args)
         if _use_ime_pipeline():
             _check_ime_target(options)
         return options
+
+    def resolve_options(self, src, options) -> Any:
+        """Resolves num_warps = 0 from the kernel source, before the cache key.
+
+        One cluster of the board configuration if the kernel uses
+        tl.dev.parallel, 1 otherwise. A source that is not a JIT function
+        (an IR file) gets one cluster.
+        """
+        if options.num_warps:
+            return options
+        fn = getattr(src, "fn", None)
+        parallel = fn is None or _uses_parallel(fn)
+        warps = board.cluster_size(options.board_config) if parallel else 1
+        return dataclasses.replace(options, num_warps=warps)
 
     def get_codegen_implementation(self, options):
         codegen_fns = {"min_dot_size": lambda lhsType, rhsType: (1, 1, 1)}

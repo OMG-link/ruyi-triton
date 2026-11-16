@@ -200,7 +200,6 @@ def test_parallel_results(device, num_warps):
     torch.testing.assert_close(out, ref)
     torch.testing.assert_close(sums, ref.reshape(3, -1).sum(1), rtol=1e-4, atol=1e-2)
     assert compiled.metadata.num_warps == num_warps
-    # With one thread the loop stays sequential: no region, one CPU.
     assert compiled.metadata.cpu_threads == num_warps
 
 
@@ -232,10 +231,19 @@ def test_parallel_forks_threads(device, tmp_path):
         assert next(r for r in rows if r["tid"] == "0")["os_tid"] == leader
 
 
-def test_kernel_without_parallel_region_keeps_one_cpu(device):
+def test_kernel_without_parallel_region_keeps_num_warps_cpus(device):
+    # The runtime reserves num_warps CPUs even without a parallel region, so
+    # a single thread can own several CPUs' scratchpad shares.
     out = torch.empty(4, dtype=torch.int32)
     compiled = _ids_kernel[(4,)](out, BUSY=1, num_warps=4)
     assert compiled.metadata.num_warps == 4
+    assert compiled.metadata.cpu_threads == 4
+
+
+def test_num_warps_zero_without_parallel_is_one(device):
+    out = torch.empty(4, dtype=torch.int32)
+    compiled = _ids_kernel[(4,)](out, BUSY=1, num_warps=0)
+    assert compiled.metadata.num_warps == 1
     assert compiled.metadata.cpu_threads == 1
 
 
