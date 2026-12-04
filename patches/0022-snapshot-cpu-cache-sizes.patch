@@ -1,0 +1,72 @@
+diff --git a/include/triton/Tools/Sys/GetEnv.h b/include/triton/Tools/Sys/GetEnv.h
+index d55e3ee76c..837df3a3dd 100644
+--- a/include/triton/Tools/Sys/GetEnv.h
++++ b/include/triton/Tools/Sys/GetEnv.h
+@@ -12,6 +12,8 @@
+ 
+ namespace mlir::triton {
+ 
++inline constexpr char CPU_CACHE_SIZES_ENV_VAR[] = "TRITON_CPU_CACHE_SIZES";
++
+ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
+     // clang-format off
+     "AMDGCN_ENABLE_DUMP",
+@@ -30,6 +32,7 @@ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
+     "MLIR_DUMP_PATH",
+     "MLIR_ENABLE_TIMING",
+     "MLIR_DISABLE_MULTITHREADING",
++    CPU_CACHE_SIZES_ENV_VAR,
+     "TRITON_DEFAULT_FP_FUSION",
+     "TRITON_DISABLE_LINE_INFO",
+     "TRITON_DUMP_MIR",
+@@ -76,14 +79,17 @@ inline void assertIsRecognized(const std::string &env) {
+ 
+ static std::mutex getenv_mutex;
+ 
+-inline std::string getStrEnv(const std::string &env) {
++inline std::optional<std::string> getOptionalStrEnv(const std::string &env) {
+   std::lock_guard<std::mutex> lock(getenv_mutex);
+   assertIsRecognized(env);
+   const char *cstr = std::getenv(env.c_str());
+   if (!cstr)
+-    return "";
+-  std::string result(cstr);
+-  return result;
++    return std::nullopt;
++  return std::string(cstr);
++}
++
++inline std::string getStrEnv(const std::string &env) {
++  return getOptionalStrEnv(env).value_or("");
+ }
+ 
+ // return value of a cache-invalidating boolean environment variable
+diff --git a/python/src/ir.cc b/python/src/ir.cc
+index e98d2cb883..aad762249c 100644
+--- a/python/src/ir.cc
++++ b/python/src/ir.cc
+@@ -2156,14 +2156,20 @@ void init_triton_env_vars(py::module &m) {
+         []() -> std::map<std::string, std::string> {
+           std::map<std::string, std::string> ret;
+           for (const auto &envVar : CACHE_INVALIDATING_ENV_VARS) {
+-            auto strVal = triton::tools::getStrEnv(envVar);
+-            if (strVal.empty())
++            auto strVal = triton::tools::getOptionalStrEnv(envVar);
++            if (!strVal)
+               continue;
+-            auto boolV = triton::tools::isEnvValueBool(strVal);
++            if (envVar == CPU_CACHE_SIZES_ENV_VAR) {
++              ret[envVar] = *strVal;
++              continue;
++            }
++            if (strVal->empty())
++              continue;
++            auto boolV = triton::tools::isEnvValueBool(*strVal);
+             if (boolV.has_value())
+               ret[envVar] = boolV.value() ? "true" : "false";
+             else
+-              ret[envVar] = strVal;
++              ret[envVar] = *strVal;
+           }
+           return ret;
+         });
