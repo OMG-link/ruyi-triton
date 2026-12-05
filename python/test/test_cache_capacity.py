@@ -108,12 +108,14 @@ def capacity_kernel(output):
     tl.store(output, 1)
 
 
-def compile_worker(cache_root, cpu, expect_probe, asynchronous, target_triple):
+def compile_worker(cache_root, cpu, expect_probe, asynchronous, target_triple, lookup_capacity):
     from triton.compiler import compiler
 
     triton.runtime.driver.set_active(CPUDriver())
     make_ttir = CPUBackend.make_ttir
-    assert get_cache_invalidating_env_vars().get(OVERRIDE) == os.environ.get(OVERRIDE)
+    value = get_cache_invalidating_env_vars().get(OVERRIDE)
+    raw_value = None if value is None else value.encode("utf-8", "surrogateescape")
+    assert raw_value == os.environb.get(OVERRIDE.encode())
 
     def current_cpu():
         assert expect_probe, "cache reuse or an override should skip host probing"
@@ -127,7 +129,8 @@ def compile_worker(cache_root, cpu, expect_probe, asynchronous, target_triple):
 
     cache_capacity._CPU_SYSFS = cache_root
     cache_capacity._current_cpu = current_cpu
-    CPUBackend.make_ttir = staticmethod(with_capacity)
+    if lookup_capacity:
+        CPUBackend.make_ttir = staticmethod(with_capacity)
 
     def warmup():
         return capacity_kernel.warmup(MockTensor("float32"), grid=(1,), target_triple=target_triple)
@@ -143,7 +146,10 @@ def compile_worker(cache_root, cpu, expect_probe, asynchronous, target_triple):
         first = warmup()
 
     assert warmup() is first
-    print(json.dumps([first.hash, first.metadata.test_capacity, first.metadata.test_sharing]))
+    if lookup_capacity:
+        print(json.dumps([first.hash, first.metadata.test_capacity, first.metadata.test_sharing]))
+    else:
+        print(json.dumps([first.hash, getattr(first.metadata, OVERRIDE)]))
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="CPU compiler integration requires Linux")
@@ -164,7 +170,7 @@ def test_compilation_cache_identity(tmp_path):
             env[OVERRIDE] = override
         result = subprocess.run(
             [sys.executable, __file__, str(sysfs), str(cpu), str(int(expect_probe)), str(int(asynchronous)),
-             target_triple],
+             target_triple, "1"],
             env=env, capture_output=True, text=True, check=False,
         )
         if not check:
@@ -197,7 +203,36 @@ def test_compilation_cache_identity(tmp_path):
     assert f"resolving L1 requires {OVERRIDE}" in missing.stderr
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="CPU compiler integration requires Linux")
+def test_non_utf8_override_is_validated_only_on_lookup(tmp_path):
+    def compile_in_process(raw_override, lookup_capacity, cache_dir):
+        env = dict(os.environb)
+        env.update({
+            OVERRIDE.encode(): raw_override,
+            b"TRITON_CACHE_DIR": os.fsencode(cache_dir),
+            b"TRITON_ALWAYS_COMPILE": b"0",
+        })
+        return subprocess.run(
+            [sys.executable, __file__, str(tmp_path), "0", "0", "0", NATIVE_TARGET, str(int(lookup_capacity))],
+            env=env, capture_output=True, text=True, check=False,
+        )
+
+    hashes = set()
+    for raw_override in (b"\xff", b"\xfe"):
+        result = compile_in_process(raw_override, False, tmp_path / "no-lookup")
+        assert result.returncode == 0, result.stderr
+        kernel_hash, snapshot = json.loads(result.stdout.splitlines()[-1])
+        assert snapshot.encode("utf-8", "surrogateescape") == raw_override
+        hashes.add(kernel_hash)
+    assert len(hashes) == 2
+
+    result = compile_in_process(b"\xff", True, tmp_path / "lookup")
+    assert result.returncode != 0
+    assert f"ValueError: invalid {OVERRIDE} entry '\\udcff'" in result.stderr
+
+
 if __name__ == "__main__":
     compile_worker(
-        Path(sys.argv[1]), int(sys.argv[2]), bool(int(sys.argv[3])), bool(int(sys.argv[4])), sys.argv[5]
+        Path(sys.argv[1]), int(sys.argv[2]), bool(int(sys.argv[3])), bool(int(sys.argv[4])),
+        sys.argv[5], bool(int(sys.argv[6])),
     )

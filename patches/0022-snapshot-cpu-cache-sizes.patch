@@ -42,31 +42,52 @@ index d55e3ee76c..837df3a3dd 100644
  
  // return value of a cache-invalidating boolean environment variable
 diff --git a/python/src/ir.cc b/python/src/ir.cc
-index e98d2cb883..aad762249c 100644
+index e98d2cb883..a7d84837d2 100644
 --- a/python/src/ir.cc
 +++ b/python/src/ir.cc
-@@ -2156,14 +2156,20 @@ void init_triton_env_vars(py::module &m) {
-         []() -> std::map<std::string, std::string> {
-           std::map<std::string, std::string> ret;
-           for (const auto &envVar : CACHE_INVALIDATING_ENV_VARS) {
+@@ -2152,20 +2152,30 @@ PyMethodDef ModuleMethods[] = {
+ } // namespace
+ 
+ void init_triton_env_vars(py::module &m) {
+-  m.def("get_cache_invalidating_env_vars",
+-        []() -> std::map<std::string, std::string> {
+-          std::map<std::string, std::string> ret;
+-          for (const auto &envVar : CACHE_INVALIDATING_ENV_VARS) {
 -            auto strVal = triton::tools::getStrEnv(envVar);
 -            if (strVal.empty())
-+            auto strVal = triton::tools::getOptionalStrEnv(envVar);
-+            if (!strVal)
-               continue;
+-              continue;
 -            auto boolV = triton::tools::isEnvValueBool(strVal);
-+            if (envVar == CPU_CACHE_SIZES_ENV_VAR) {
-+              ret[envVar] = *strVal;
-+              continue;
-+            }
-+            if (strVal->empty())
-+              continue;
-+            auto boolV = triton::tools::isEnvValueBool(*strVal);
-             if (boolV.has_value())
-               ret[envVar] = boolV.value() ? "true" : "false";
-             else
+-            if (boolV.has_value())
+-              ret[envVar] = boolV.value() ? "true" : "false";
+-            else
 -              ret[envVar] = strVal;
-+              ret[envVar] = *strVal;
-           }
-           return ret;
-         });
+-          }
+-          return ret;
+-        });
++  m.def("get_cache_invalidating_env_vars", []() {
++    py::dict ret;
++    for (const auto &envVar : CACHE_INVALIDATING_ENV_VARS) {
++      auto strVal = triton::tools::getOptionalStrEnv(envVar);
++      if (!strVal)
++        continue;
++      if (envVar == CPU_CACHE_SIZES_ENV_VAR) {
++        // Preserve every byte so the capacity lookup can validate the value.
++        auto value = py::reinterpret_steal<py::str>(PyUnicode_DecodeUTF8(
++            strVal->data(), strVal->size(), "surrogateescape"));
++        if (!value)
++          throw py::error_already_set();
++        ret[py::str(envVar)] = value;
++        continue;
++      }
++      if (strVal->empty())
++        continue;
++      auto boolV = triton::tools::isEnvValueBool(*strVal);
++      if (boolV.has_value())
++        ret[py::str(envVar)] = py::str(*boolV ? "true" : "false");
++      else
++        ret[py::str(envVar)] = py::str(*strVal);
++    }
++    return ret;
++  });
+   PyModule_AddFunctions(m.ptr(), ModuleMethods);
+ }
