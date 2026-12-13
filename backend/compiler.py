@@ -137,7 +137,7 @@ def _get_sanitizer_type():
     return sanitizer_type
 
 
-def _ttir_to_ttsharedir(mod):
+def _ttir_to_ttsharedir(mod, *, no_alias=False):
     # Get Triton-MLIR as string
     ttir_code = str(mod)
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -161,6 +161,9 @@ def _ttir_to_ttsharedir(mod):
 
             # has to run before the other passes as operates on the tt dialect
             subprocess_args.insert(2, "--add-llvm-debug-info")
+
+        if no_alias:
+            subprocess_args.insert(2, "--mark-noalias-args")
 
         subprocess.check_call(subprocess_args)
         _dump_ir_if_needed([dst_path])
@@ -973,9 +976,13 @@ class CPUOptions:
     # Name of the board configuration the kernel runs with (board.py).
     board_config: str = None
     allow_fp_reassoc: bool = False
+    # The caller guarantees that distinct kernel pointer arguments do not
+    # access overlapping memory ranges.
+    no_alias: bool = False
 
     def __post_init__(self):
-        pass
+        if not isinstance(self.no_alias, bool):
+            raise ValueError(f"no_alias must be a bool, got {self.no_alias!r}")
 
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
@@ -1065,7 +1072,7 @@ class CPUBackend(BaseBackend):
     def add_stages(self, stages, options, language):
         stages["ttir"] = lambda src, metadata: self.make_ttir(src, metadata, options)
         stages["ttsharedir"] = lambda src, metadata: _record_spm(
-            _ttir_to_ttsharedir(src), metadata, options)
+            _ttir_to_ttsharedir(src, no_alias=options.no_alias), metadata, options)
         stages["ttsharedir.opt"] = lambda src, metadata: _optimize_ttsharedir(src)
         stages["llir"] = lambda src, metadata: _record_cpu_threads(
             _ttsharedir_to_llir(src, options), metadata, options)

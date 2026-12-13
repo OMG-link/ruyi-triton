@@ -1,2 +1,3 @@
 add_subdirectory(AddLLVMDebugInfo)
 add_subdirectory(ExpandFloat8Conversions)
+add_subdirectory(MarkNoAliasArgs)
